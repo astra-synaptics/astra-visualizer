@@ -1,7 +1,9 @@
 import argparse
+import queue
 import time
 import threading
 from collections import deque
+from dataclasses import dataclass
 
 from dash import Dash, dcc, html
 from dash.dependencies import Input, Output
@@ -10,87 +12,230 @@ import plotly.graph_objs as go
 from .remote import remote_command_runner_factory, RemoteCommandError
 
 
+KB_PER_GB = 1024 * 1024
+SYSTEM_STATS_CMD = (
+    "awk '/^cpu/ {print}' /proc/stat && "
+    "awk '/^MemTotal:/ {print \"MemTotal \" $2} /^MemAvailable:/ {print \"MemAvailable \" $2}' /proc/meminfo && "
+    "printf 'NPUInferenceTime ' && cat /sys/class/misc/synap/statistics/inference_time"
+)
+
+
+@dataclass(slots=True)
+class StatsSnapshot:
+    ts: float
+    cpu: dict[str, list[int]]
+    mem_total_kb: int
+    mem_available_kb: int
+    npu_time_us: int
+
+    @classmethod
+    def from_raw(cls, raw: str, ts: float) -> "StatsSnapshot":
+        cpu_stats: dict[str, list[int]] = {}
+        mem_total_kb: int | None = None
+        mem_available_kb: int | None = None
+        npu_time_us: int | None = None
+
+        for line in raw.splitlines():
+            parts = line.split()
+            if not parts:
+                continue
+
+            key = parts[0]
+            if key.startswith("cpu"):
+                cpu_stats[key] = [int(val) for val in parts[1:]]
+            elif key == "MemTotal" and len(parts) >= 2:
+                mem_total_kb = int(parts[1])
+            elif key == "MemAvailable" and len(parts) >= 2:
+                mem_available_kb = int(parts[1])
+            elif key == "NPUInferenceTime" and len(parts) >= 2:
+                npu_time_us = int(parts[1])
+
+        missing: list[str] = []
+        if not cpu_stats:
+            missing.append("cpu")
+        if mem_total_kb is None:
+            missing.append("MemTotal")
+        if mem_available_kb is None:
+            missing.append("MemAvailable")
+        if npu_time_us is None:
+            missing.append("NPUInferenceTime")
+        if missing:
+            raise ValueError(f"Missing stats fields from device output: {', '.join(missing)}")
+
+        return cls(ts, cpu_stats, mem_total_kb, mem_available_kb, npu_time_us)
+
+    def delta(self, previous: "StatsSnapshot") -> "StatsDelta":
+        return StatsDelta.from_snapshots(self, previous)
+
+
+@dataclass(slots=True)
+class StatsDelta:
+    elapsed_s: float
+    cpu_total: dict[str, int]
+    cpu_idle: dict[str, int]
+    npu_time_us: int
+
+    @classmethod
+    def from_snapshots(cls, current: StatsSnapshot, previous: StatsSnapshot) -> "StatsDelta":
+        cpu_total: dict[str, int] = {}
+        cpu_idle: dict[str, int] = {}
+
+        for cpu_name, curr_ticks in current.cpu.items():
+            prev_ticks = previous.cpu.get(cpu_name)
+            if prev_ticks is None:
+                continue
+            cpu_total[cpu_name] = sum(curr - prev for prev, curr in zip(prev_ticks, curr_ticks))
+            cpu_idle[cpu_name] = (curr_ticks[3] + curr_ticks[4]) - (prev_ticks[3] + prev_ticks[4])
+
+        return cls(
+            current.ts - previous.ts,
+            cpu_total,
+            cpu_idle,
+            current.npu_time_us - previous.npu_time_us,
+        )
+
+
 class SystemProfiler:
     
     def __init__(self, board_address: str | None, history_length: int = 100, interval_ms: int = 500):
+        if interval_ms <= 0:
+            raise ValueError("Polling interval must be greater than 0 ms")
+        if history_length <= 0:
+            raise ValueError("History length must be greater than 0")
+
         self.cmd_runner = remote_command_runner_factory(board_address)
         self.history_length = history_length
         self.interval_s = interval_ms / 1000
 
-        self.previous_stats: dict = {}
+        self._previous_stats: StatsSnapshot | None = None
+        self._total_mem_kb: int | None = None
 
         self.cpu_time_points: deque = deque(maxlen=history_length)
         self.cpu_usage_history: dict[str, deque] = {}
         self.npu_usage_history: deque = deque(maxlen=history_length)
         self.mem_used_history: dict[str, deque] = {"amount": deque(maxlen=history_length), "percent": deque(maxlen=history_length)}
-        self._total_mem_gb: float = int(self.cmd_runner.run_cmd("awk '/MemTotal/ {print $2}' /proc/meminfo")) / 1_048_576  # in GB
 
         self.lock = threading.Lock()
-        self._start_polling_thread()
+        self._stats_queue: queue.Queue[StatsSnapshot | None] = queue.Queue(maxsize=8)
+        self._stop_event = threading.Event()
+        self._last_error: BaseException | None = None
+        self._threads: list[threading.Thread] = []
+        self.start()
 
     @property
     def total_mem_gb(self) -> float:
-        return self._total_mem_gb
+        with self.lock:
+            total_mem_kb = self._total_mem_kb
+        return (total_mem_kb / KB_PER_GB) if total_mem_kb else 0.0
+
+    def start(self) -> None:
+        if self._threads:
+            return
+
+        self._threads = [
+            threading.Thread(target=self._poll_loop, name="SystemProfilerPoll", daemon=True),
+            threading.Thread(target=self._process_loop, name="SystemProfilerProcess", daemon=True),
+        ]
+        for thread in self._threads:
+            thread.start()
+
+    def stop(self, *, timeout: float | None = None) -> None:
+        self._stop_event.set()
+        self._enqueue_snapshot(None)
+        for thread in self._threads:
+            if thread is not threading.current_thread():
+                thread.join(timeout=timeout)
+
+    def raise_if_failed(self) -> None:
+        with self.lock:
+            error = self._last_error
+        if error:
+            raise RuntimeError(f"System profiler stopped: {error}") from error
     
     @staticmethod
-    def parse_stats(raw: str) -> dict[str, list[int]]:
-        stats = {"cpu": {}, "npu": {}, "mem": {}, "ts": None}
-        raw_data = [line for line in raw.splitlines() if line.strip()]
-        assert len(raw_data) >= 7, "Expected at least 7 lines of stats data"
-        cpu_stats = raw_data[:5]  # first 5 lines for CPU stats
-        stats["cpu"].update({
-            parts[0]: list(map(int, parts[1:]))
-            for parts in (line.strip().split() for line in cpu_stats)
-        })
-        stats["mem"]["MemAvailable"] = int(raw_data[5].strip()) / 1_048_576
-        stats["npu"]["infer_time_us"] = int(raw_data[6].strip())
-        return stats
+    def _clamp_percent(value: float) -> float:
+        return min(max(0.0, value), 100.0)
 
-    @staticmethod
-    def compute_cpu_usage(prev_stats: dict, curr_stats: dict) -> dict[str, float]:
-        usage = {}
-        for proc in prev_stats:
-            prev, curr = prev_stats[proc], curr_stats[proc]
-            total = sum(c2 - c1 for c1, c2 in zip(prev, curr))
-            idle = (curr[3] + curr[4]) - (prev[3] + prev[4])
-            usage[proc] = 100.0 * (1 - idle / total) if total > 0 else 0.0
-        return usage
+    def _record_error(self, error: BaseException) -> None:
+        with self.lock:
+            self._last_error = error
 
-    def _start_polling_thread(self):
-        def poll_loop():
-            while True:
+    def _enqueue_snapshot(self, snapshot: StatsSnapshot | None) -> None:
+        while True:
+            try:
+                self._stats_queue.put_nowait(snapshot)
+                return
+            except queue.Full:
                 try:
-                    raw_stats: str = self.cmd_runner.run_cmd("head -n 5 /proc/stat && awk '/MemAvailable/ {print $2}' /proc/meminfo && cat /sys/class/misc/synap/statistics/inference_time")
-                except RemoteCommandError as e:
-                    raise RuntimeError(f"Failed to fetch system stats: {e}\n\nPress Ctrl + C to exit") from e
+                    self._stats_queue.get_nowait()
+                except queue.Empty:
+                    return
 
-                curr_stats = self.parse_stats(raw_stats)
-                curr_ts = time.time()
+    def _poll_loop(self) -> None:
+        next_poll = time.monotonic()
+        while not self._stop_event.is_set():
+            now = time.monotonic()
+            if now < next_poll and self._stop_event.wait(timeout=next_poll - now):
+                break
 
-                if self.previous_stats:
-                    time_delta_s = curr_ts - self.previous_stats["ts"]
-                    cpu_usage = self.compute_cpu_usage(self.previous_stats["cpu"], curr_stats["cpu"])
-                    npu_usage = 100.0 * (curr_stats["npu"]["infer_time_us"] - self.previous_stats["npu"]["infer_time_us"]) / (time_delta_s * 1_000_000)
-                    npu_usage = min(max(0.0, npu_usage), 100.0)
-                    mem_used = self._total_mem_gb - curr_stats["mem"]["MemAvailable"]
-                    mem_used_percent = (mem_used / self._total_mem_gb) * 100.0
+            try:
+                raw_stats = self.cmd_runner.run_cmd(SYSTEM_STATS_CMD)
+                snapshot = StatsSnapshot.from_raw(raw_stats or "", time.monotonic())
+            except (RemoteCommandError, ValueError) as e:
+                self._record_error(e)
+                self._stop_event.set()
+                self._enqueue_snapshot(None)
+                break
+
+            self._enqueue_snapshot(snapshot)
+            next_poll += self.interval_s
+            if next_poll < time.monotonic() - self.interval_s:
+                next_poll = time.monotonic()
+
+    def _process_loop(self) -> None:
+        while True:
+            curr_stats = self._stats_queue.get()
+            if curr_stats is None:
+                break
+
+            try:
+                if self._previous_stats:
+                    delta = curr_stats.delta(self._previous_stats)
+                    self._append_delta(curr_stats, delta)
+                else:
                     with self.lock:
-                        self.cpu_time_points.append(curr_ts)
-                        for cpu, val in cpu_usage.items():
-                            if cpu not in self.cpu_usage_history:
-                                self.cpu_usage_history[cpu] = deque(maxlen=self.history_length)
-                            self.cpu_usage_history[cpu].append(val)
-                        self.npu_usage_history.append(npu_usage)
-                        self.mem_used_history["amount"].append(mem_used)
-                        self.mem_used_history["percent"].append(mem_used_percent)
+                        self._total_mem_kb = curr_stats.mem_total_kb
+            except Exception as e:
+                self._record_error(e)
+                self._stop_event.set()
+                break
 
-                self.previous_stats.clear()
-                self.previous_stats.update(curr_stats)
-                self.previous_stats["ts"] = curr_ts
+            self._previous_stats = curr_stats
 
-                time.sleep(self.interval_s)
+    def _append_delta(self, curr_stats: StatsSnapshot, delta: StatsDelta) -> None:
+        if delta.elapsed_s <= 0:
+            return
 
-        threading.Thread(target=poll_loop, daemon=True).start()
+        cpu_usage = {
+            cpu_name: self._clamp_percent(100.0 * (1.0 - delta.cpu_idle[cpu_name] / total_ticks))
+            for cpu_name, total_ticks in delta.cpu_total.items()
+            if total_ticks > 0
+        }
+        npu_usage = self._clamp_percent(100.0 * delta.npu_time_us / (delta.elapsed_s * 1_000_000))
+        mem_used_kb = curr_stats.mem_total_kb - curr_stats.mem_available_kb
+        mem_used_gb = mem_used_kb / KB_PER_GB
+        mem_used_percent = self._clamp_percent(100.0 * mem_used_kb / curr_stats.mem_total_kb)
+
+        with self.lock:
+            self._total_mem_kb = curr_stats.mem_total_kb
+            self.cpu_time_points.append(curr_stats.ts)
+            for cpu, val in cpu_usage.items():
+                if cpu not in self.cpu_usage_history:
+                    self.cpu_usage_history[cpu] = deque(maxlen=self.history_length)
+                self.cpu_usage_history[cpu].append(val)
+            self.npu_usage_history.append(npu_usage)
+            self.mem_used_history["amount"].append(mem_used_gb)
+            self.mem_used_history["percent"].append(mem_used_percent)
 
     def get_cpu_history(self):
         with self.lock:
@@ -139,9 +284,14 @@ if __name__ == "__main__":
         help="Port for running display webapp (default: %(default)s)"
     )
     args = parser.parse_args()
+    if args.interval <= 0:
+        parser.error("--interval must be greater than 0 ms")
+    if args.window <= 0:
+        parser.error("--window must be greater than 0 seconds")
 
     # === Dash App ===
-    profiler = SystemProfiler(args.board_address, interval_ms=args.interval)
+    history_length = max(2, int(args.window * 1000 / args.interval) + 2)
+    profiler = SystemProfiler(args.board_address, history_length=history_length, interval_ms=args.interval)
 
     app = Dash(__name__)
     app.title = "Live Resource Usage"
@@ -165,6 +315,7 @@ if __name__ == "__main__":
         Input("update-timer", "n_intervals")
     )
     def update_graph_and_text(_):
+        profiler.raise_if_failed()
         window_s = args.window
         cpu_times, cpu_data = profiler.get_cpu_history()
         npu_times, npu_data = profiler.get_npu_history()
@@ -240,4 +391,7 @@ if __name__ == "__main__":
         return cpu_fig, npu_fig, mem_fig, "\n".join(text_stats)
 
 
-    app.run(debug=True, host="localhost", port=args.port)
+    try:
+        app.run(debug=True, host="localhost", port=args.port, use_reloader=False)
+    finally:
+        profiler.stop(timeout=1.0)
