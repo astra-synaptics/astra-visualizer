@@ -33,6 +33,7 @@ python3 -m src.dashboard -b <board IP>
 * `-i/--interval`: Polling interval in milliseconds (default: 500 ms)
 * `-w/--window`: Statistics sliding window length in seconds (default: 10 s)
 * `--port`: Port for running display dashboard webapp (default: 8050)
+* `--proc-family`: Processor family for NPU inference stats file selection (`sl16xx` or `sl26xx`). Overrides hostname auto-detection and is required if the family cannot be reliably detected.
 
 Once started, you should see an output like:
 ```sh

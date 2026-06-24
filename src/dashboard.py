@@ -1,5 +1,7 @@
 import argparse
 import queue
+import re
+import shlex
 import time
 import threading
 from collections import deque
@@ -9,15 +11,74 @@ from dash import Dash, dcc, html
 from dash.dependencies import Input, Output
 import plotly.graph_objs as go
 
-from .remote import remote_command_runner_factory, RemoteCommandError
+from .remote import BaseCommandRunner, remote_command_runner_factory, RemoteCommandError
 
 
 KB_PER_GB = 1024 * 1024
-SYSTEM_STATS_CMD = (
-    "awk '/^cpu/ {print}' /proc/stat && "
-    "awk '/^MemTotal:/ {print \"MemTotal \" $2} /^MemAvailable:/ {print \"MemAvailable \" $2}' /proc/meminfo && "
-    "printf 'NPUInferenceTime ' && cat /sys/class/misc/synap/statistics/inference_time"
+PROC_FAMILY_TO_INFERENCE_STATS = {
+    "sl16xx": "/sys/class/misc/synap/statistics/inference_time",
+    "sl26xx": "/sys/class/misc/torq/statistics/torq_inference_time",
+}
+PROC_FAMILY_RE = re.compile(r"(?<![a-z0-9])sl(16|26)\d{2}(?![a-z0-9])", re.IGNORECASE)
+ADB_DEVICE_FAMILY_RE = re.compile(r"^sl(16|26)x\d+$", re.IGNORECASE)
+HOSTNAME_CMD = (
+    "(cat /etc/hostname 2>/dev/null || true); "
+    "(hostname 2>/dev/null || true); "
+    "(uname -n 2>/dev/null || true)"
 )
+
+
+def build_system_stats_cmd(inference_stats_path: str) -> str:
+    quoted_path = shlex.quote(inference_stats_path)
+    return (
+        "awk '/^cpu/ {print}' /proc/stat && "
+        "awk '/^MemTotal:/ {print \"MemTotal \" $2} /^MemAvailable:/ {print \"MemAvailable \" $2}' /proc/meminfo && "
+        f"printf 'NPUInferenceTime ' && cat {quoted_path}"
+    )
+
+
+def parse_proc_family(value: str) -> str:
+    normalized = value.lower()
+    aliases = {
+        "sl16": "sl16xx",
+        "sl16xx": "sl16xx",
+        "sl26": "sl26xx",
+        "sl26xx": "sl26xx",
+    }
+    try:
+        return aliases[normalized]
+    except KeyError as e:
+        valid_values = ", ".join(sorted(aliases))
+        raise argparse.ArgumentTypeError(f"expected one of: {valid_values}") from e
+
+
+def proc_family_from_text(text: str) -> str | None:
+    families = {f"sl{match.group(1)}xx" for match in PROC_FAMILY_RE.finditer(text)}
+    if len(families) == 1:
+        return families.pop()
+    return None
+
+
+def proc_family_from_adb_id(board_address: str | None) -> str | None:
+    if not board_address:
+        return None
+    match = ADB_DEVICE_FAMILY_RE.fullmatch(board_address)
+    if not match:
+        return None
+    return f"sl{match.group(1)}xx"
+
+
+def detect_proc_family(cmd_runner: BaseCommandRunner, board_address: str | None) -> str | None:
+    try:
+        hostname_text = cmd_runner.run_cmd(HOSTNAME_CMD) or ""
+    except RemoteCommandError:
+        hostname_text = ""
+
+    return proc_family_from_text(hostname_text) or proc_family_from_adb_id(board_address)
+
+
+def validate_inference_stats_path(cmd_runner: BaseCommandRunner, path: str) -> None:
+    cmd_runner.run_cmd(f"test -r {shlex.quote(path)}")
 
 
 @dataclass(slots=True)
@@ -97,13 +158,20 @@ class StatsDelta:
 
 class SystemProfiler:
     
-    def __init__(self, board_address: str | None, history_length: int = 100, interval_ms: int = 500):
+    def __init__(
+        self,
+        cmd_runner: BaseCommandRunner,
+        inference_stats_path: str,
+        history_length: int = 100,
+        interval_ms: int = 500
+    ):
         if interval_ms <= 0:
             raise ValueError("Polling interval must be greater than 0 ms")
         if history_length <= 0:
             raise ValueError("History length must be greater than 0")
 
-        self.cmd_runner = remote_command_runner_factory(board_address)
+        self.cmd_runner = cmd_runner
+        self.system_stats_cmd = build_system_stats_cmd(inference_stats_path)
         self.history_length = history_length
         self.interval_s = interval_ms / 1000
 
@@ -179,7 +247,7 @@ class SystemProfiler:
                 break
 
             try:
-                raw_stats = self.cmd_runner.run_cmd(SYSTEM_STATS_CMD)
+                raw_stats = self.cmd_runner.run_cmd(self.system_stats_cmd)
                 snapshot = StatsSnapshot.from_raw(raw_stats or "", time.monotonic())
             except (RemoteCommandError, ValueError) as e:
                 self._record_error(e)
@@ -283,15 +351,45 @@ if __name__ == "__main__":
         default=8050, 
         help="Port for running display webapp (default: %(default)s)"
     )
+    parser.add_argument(
+        "--proc-family",
+        type=parse_proc_family,
+        help="Processor family for NPU stats file selection. Valid values: sl16xx, sl26xx. Overrides auto-detection."
+    )
     args = parser.parse_args()
     if args.interval <= 0:
         parser.error("--interval must be greater than 0 ms")
     if args.window <= 0:
         parser.error("--window must be greater than 0 seconds")
 
+    try:
+        cmd_runner = remote_command_runner_factory(args.board_address)
+    except ValueError as e:
+        parser.error(str(e))
+
+    proc_family = args.proc_family or detect_proc_family(cmd_runner, args.board_address)
+    if proc_family is None:
+        parser.error(
+            "could not reliably determine processor family from the device hostname; "
+            "provide --proc-family sl16xx or --proc-family sl26xx"
+        )
+
+    inference_stats_path = PROC_FAMILY_TO_INFERENCE_STATS[proc_family]
+    try:
+        validate_inference_stats_path(cmd_runner, inference_stats_path)
+    except RemoteCommandError as e:
+        parser.error(f"selected {proc_family} inference stats file is not readable: {e}")
+
+    print(f"Using processor family {proc_family.upper()} with inference stats file {inference_stats_path}")
+
     # === Dash App ===
     history_length = max(2, int(args.window * 1000 / args.interval) + 2)
-    profiler = SystemProfiler(args.board_address, history_length=history_length, interval_ms=args.interval)
+    profiler = SystemProfiler(
+        cmd_runner,
+        inference_stats_path,
+        history_length=history_length,
+        interval_ms=args.interval
+    )
 
     app = Dash(__name__)
     app.title = "Live Resource Usage"

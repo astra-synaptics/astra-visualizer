@@ -154,7 +154,7 @@ def remote_command_runner_factory(
     if board_address is None:
         return ADBCommandRunner(device_id="SL16x0", timeout=timeout)
     
-    ADB_ID_PATTERN = re.compile(r"^SL16x\d+$")
+    ADB_ID_PATTERN = re.compile(r"^SL(?:16|26)x\d+$")
     IPV4_PATTERN = re.compile(
         r"^(?:(?:25[0-5]|2[0-4]\d|1\d{2}|[1-9]?\d)\.){3}"
         r"(?:25[0-5]|2[0-4]\d|1\d{2}|[1-9]?\d)$"
